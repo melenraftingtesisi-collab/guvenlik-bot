@@ -119,6 +119,7 @@ let globalSock = null;
 let zamanlayicilar = [];
 let yenidenBaglanmaZamanlayici = null;
 let sonGrupCekimi = 0;
+let iletilenBildirimSayisi = 0; // günlük rapor için
 
 // --- FİLTRE YÖNETİMİ (WhatsApp komutlarıyla güncellenebilir) ---
 const FILTRE_DOSYASI = 'filtreler.json';
@@ -480,6 +481,7 @@ async function baslat() {
         }
         await delay(800);
       }
+      iletilenBildirimSayisi++;
       console.log(`✅ Bildirim iletildi: [${kaynakGrupAdi}] ${gonderen} (${medyalar.length} medya)`);
     } catch (sendErr) {
       console.error('Mesaj/medya gönderilirken hata:', sendErr?.message || sendErr);
@@ -667,5 +669,36 @@ async function baslat() {
     }
   });
 }
+
+// --- GÜNLÜK "BOT AKTİF" MESAJI (her sabah 08:00, İstanbul saati) ---
+const GUNLUK_SAAT = '08:00';
+const GUNLUK_DOSYA = 'son-gunluk-mesaj.txt';
+
+setInterval(async () => {
+  try {
+    const simdi = new Date();
+    const saat = simdi.toLocaleTimeString('tr-TR', { timeZone: 'Europe/Istanbul', hour: '2-digit', minute: '2-digit' });
+    const bugun = simdi.toLocaleDateString('tr-TR', { timeZone: 'Europe/Istanbul' });
+    if (saat < GUNLUK_SAAT) return;
+
+    let sonGun = '';
+    try { sonGun = fs.readFileSync(GUNLUK_DOSYA, 'utf-8').trim(); } catch {}
+    if (sonGun === bugun) return; // bugün zaten gönderildi
+
+    if (sonBaglantiDurumu !== 'bagli' || !globalSock) return;
+    let hedef = null;
+    try { hedef = JSON.parse(fs.readFileSync(GRUP_ONBELLEK, 'utf-8')).hedef; } catch {}
+    if (!hedef) return;
+
+    await globalSock.sendMessage(hedef, {
+      text: `✅ *Güvenlik botu aktif*\n📅 ${bugun}\n📨 Son rapordan bu yana iletilen bildirim: ${iletilenBildirimSayisi}`
+    });
+    fs.writeFileSync(GUNLUK_DOSYA, bugun);
+    iletilenBildirimSayisi = 0;
+    console.log('[Günlük] Bot aktif mesajı gönderildi.');
+  } catch (e) {
+    console.error('Günlük mesaj gönderilemedi:', e?.message || e);
+  }
+}, 60 * 1000);
 
 baslat();
