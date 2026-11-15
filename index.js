@@ -1,6 +1,14 @@
 import http from 'http';
 import fs from 'fs';
-import makeWASocket, { useMultiFileAuthState, DisconnectReason, delay, downloadMediaMessage } from '@whiskeysockets/baileys';
+import crypto from 'crypto';
+import makeWASocket, {
+  useMultiFileAuthState,
+  DisconnectReason,
+  delay,
+  downloadMediaMessage,
+  fetchLatestBaileysVersion,
+  Browsers
+} from '@whiskeysockets/baileys';
 
 // --- HATA KALKANI ---
 process.on('uncaughtException', (err) => {
@@ -21,16 +29,52 @@ const KAYNAK_GRUPLAR = [
   "AYEDAŞ GM GÜVENLİK"
 ];
 const AUTH_KLASORU = 'auth_session';
+const GRUP_ONBELLEK = 'gruplar.json';
+
+// Fotoğraflar açıklamadan önce gelirse ne kadar süre saklansın (10 dk)
+const MEDYA_BEKLEME_MS = 10 * 60 * 1000;
+// Bir kişiden en fazla kaç bekleyen medya saklansın
+const MAX_MEDYA = 30;
+// Son mesajdan sonra bildirimi göndermeden önce ne kadar beklensin (15 sn)
+const PAKET_BEKLEME_MS = 15000;
 
 // --- 1. Port Dinleyici + Kendi Kendini Uyandırma ---
 const PORT = process.env.PORT || 3000;
 let sonBaglantiDurumu = 'baslatiliyor';
 
-http.createServer((req, res) => {
+// QR sayfası: sadece QR=1 ile çalışırken, tahmin edilemez bir adreste açılır
+let sonQr = null;
+const QR_YOLU = '/qr-' + crypto.randomBytes(3).toString('hex');
+
+http.createServer(async (req, res) => {
+  if (process.env.QR === '1' && req.url === QR_YOLU) {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    if (sonBaglantiDurumu === 'bagli') {
+      return res.end('<h1 style="font-family:sans-serif;color:green">✅ Bağlandı! Konsola dönüp Ctrl + C yapabilirsiniz.</h1>');
+    }
+    if (!sonQr) {
+      return res.end('<meta http-equiv="refresh" content="3"><p style="font-family:sans-serif">QR bekleniyor...</p>');
+    }
+    try {
+      const QRCode = (await import('qrcode')).default;
+      const resim = await QRCode.toDataURL(sonQr, { width: 400, margin: 2 });
+      return res.end(`<meta http-equiv="refresh" content="5">
+<div style="font-family:sans-serif;text-align:center;padding:20px">
+<h2>WhatsApp &gt; Bağlı cihazlar &gt; Cihaz bağla</h2>
+<img src="${resim}" alt="QR"><p>Sayfa 5 saniyede bir kendini yeniler.</p></div>`);
+    } catch (e) {
+      return res.end('QR oluşturulamadı. Sunucuda "npm install qrcode" çalıştırın.');
+    }
+  }
   res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
   res.end(`Guvenlik Botu Aktif. WhatsApp durumu: ${sonBaglantiDurumu}`);
 }).listen(PORT, () => {
   console.log(`Web portu dinleniyor: ${PORT}`);
+  if (process.env.QR === '1') {
+    console.log('\n========================================');
+    console.log('QR SAYFASI: http://SUNUCU_IP:' + PORT + QR_YOLU);
+    console.log('========================================\n');
+  }
 });
 
 // Render bu değişkeni otomatik verir (https://xxx.onrender.com).
@@ -74,6 +118,93 @@ const TEMEL_KOKLER = [
 let globalSock = null;
 let zamanlayicilar = [];
 let yenidenBaglanmaZamanlayici = null;
+let sonGrupCekimi = 0;
+
+// --- FİLTRE YÖNETİMİ (WhatsApp komutlarıyla güncellenebilir) ---
+const FILTRE_DOSYASI = 'filtreler.json';
+const islenenKomutlar = new Set(); // aynı komut iki kez gelirse tekrar işlenmesin
+
+function sadelestir(metin) {
+  return metin.toLocaleLowerCase('tr-TR')
+    .replace(/ı/g, 'i').replace(/ğ/g, 'g').replace(/ü/g, 'u')
+    .replace(/ş/g, 's').replace(/ö/g, 'o').replace(/ç/g, 'c');
+}
+
+let aktifKokler = (() => {
+  try {
+    const liste = JSON.parse(fs.readFileSync(FILTRE_DOSYASI, 'utf-8'));
+    if (Array.isArray(liste) && liste.length) {
+      console.log(`📂 Filtre listesi dosyadan yüklendi (${liste.length} kelime).`);
+      return liste;
+    }
+  } catch {}
+  return [...TEMEL_KOKLER];
+})();
+
+function filtreleriKaydet() {
+  try {
+    fs.writeFileSync(FILTRE_DOSYASI, JSON.stringify(aktifKokler, null, 2));
+  } catch (e) {
+    console.error('Filtre dosyası kaydedilemedi:', e?.message || e);
+  }
+}
+
+// Komut metnini işler, gruba gönderilecek cevabı döndürür
+function filtreKomutu(metin) {
+  const bosluk = metin.indexOf(' ');
+  const komut = sadelestir(bosluk === -1 ? metin : metin.slice(0, bosluk)).trim();
+  const kelimeler = (bosluk === -1 ? '' : metin.slice(bosluk + 1))
+    .split(',')
+    .map(k => k.toLocaleLowerCase('tr-TR').trim())
+    .filter(Boolean);
+
+  if (komut === '!liste') {
+    const gorunen = [...new Set(aktifKokler.map(sadelestir))].sort();
+    return `📋 *Filtre listesi (${gorunen.length} kelime):*\n${gorunen.join(', ')}`;
+  }
+
+  if (komut === '!ekle') {
+    if (!kelimeler.length) return '⚠️ Kullanım: !ekle kelime1, kelime2';
+    const eklenen = [];
+    for (const k of kelimeler) {
+      // Hem Türkçe hem sadeleştirilmiş hali eklenir: "kapı" ve "kapi"
+      for (const bicim of new Set([k, sadelestir(k)])) {
+        if (!aktifKokler.includes(bicim)) { aktifKokler.push(bicim); eklenen.push(bicim); }
+      }
+    }
+    filtreleriKaydet();
+    return eklenen.length
+      ? `✅ Eklendi: ${[...new Set(eklenen.map(sadelestir))].join(', ')}`
+      : 'ℹ️ Bu kelimeler zaten listede.';
+  }
+
+  if (komut === '!sil') {
+    if (!kelimeler.length) return '⚠️ Kullanım: !sil kelime1, kelime2';
+    const silinecek = new Set(kelimeler.map(sadelestir));
+    const once = aktifKokler.length;
+    aktifKokler = aktifKokler.filter(k => !silinecek.has(sadelestir(k)));
+    filtreleriKaydet();
+    return once !== aktifKokler.length
+      ? `🗑️ Silindi: ${[...silinecek].join(', ')}`
+      : 'ℹ️ Bu kelimeler listede bulunamadı.';
+  }
+
+  if (komut === '!sifirla') {
+    aktifKokler = [...TEMEL_KOKLER];
+    filtreleriKaydet();
+    return `♻️ Filtre listesi varsayılana döndü (${aktifKokler.length} kelime).`;
+  }
+
+  if (komut === '!yardim') {
+    return '🤖 *Filtre komutları*\n' +
+      '!liste → filtre kelimelerini gösterir\n' +
+      '!ekle kelime1, kelime2 → kelime ekler\n' +
+      '!sil kelime1, kelime2 → kelime siler\n' +
+      '!sifirla → listeyi varsayılana döndürür';
+  }
+
+  return null;
+}
 
 const medyaKuyrugu = new Map();
 const sonGelenMedyalar = new Map();
@@ -82,7 +213,7 @@ const sonGelenMedyalar = new Map();
 setInterval(() => {
   const simdi = Date.now();
   for (const [anahtar, liste] of sonGelenMedyalar) {
-    const kalan = liste.filter(item => simdi - item.zaman < 120000);
+    const kalan = liste.filter(item => simdi - item.zaman < MEDYA_BEKLEME_MS);
     if (kalan.length === 0) sonGelenMedyalar.delete(anahtar);
     else sonGelenMedyalar.set(anahtar, kalan);
   }
@@ -110,10 +241,20 @@ async function baslat() {
 
   const { state, saveCreds } = await useMultiFileAuthState(AUTH_KLASORU);
 
+  // Eski WhatsApp sürümüyle bağlanmak eşleştirme kodunun reddedilmesinin en sık nedenidir
+  let version;
+  try {
+    ({ version } = await fetchLatestBaileysVersion());
+    console.log(`[BİLGİ] WhatsApp Web sürümü: ${version.join('.')}`);
+  } catch {
+    console.log('[Uyarı] Güncel sürüm alınamadı, varsayılan kullanılacak.');
+  }
+
   const sock = makeWASocket({
+    ...(version ? { version } : {}),
     auth: state,
     printQRInTerminal: false,
-    browser: ['Ubuntu', 'Chrome', '20.0.04'],
+    browser: Browsers.ubuntu('Chrome'),
     defaultQueryTimeoutMs: 60000,
     connectTimeoutMs: 60000,
     keepAliveIntervalMs: 25000,
@@ -125,25 +266,26 @@ async function baslat() {
   globalSock = sock;
   sock.ev.on('creds.update', saveCreds);
 
-  if (!sock.authState.creds.registered) {
-    console.log(`[BİLGİ] Oturum yok, ${TELEFON_NUMARANIZ} için eşleştirme kodu isteniyor...`);
-    setTimeout(async () => {
-      try {
-        const kod = await sock.requestPairingCode(TELEFON_NUMARANIZ);
-        console.log('\n========================================');
-        console.log(`🔑 EŞLEŞTİRME KODUNUZ: ${kod}`);
-        console.log('========================================\n');
-      } catch (hata) {
-        console.error('Eşleştirme kodu üretilirken hata oluştu:', hata);
-      }
-    }, 5000);
-  }
+  let kodIstendi = false;
 
   let hedefGrupJid = null;
   const dinlenenGruplar = new Map();
 
-  // hataFirlat=true ise hata dışarı atılır (sağlık kontrolü için)
-  async function gruplariGuncelle(hataFirlat = false) {
+  // Önbellekten yükle: grup listesi alınamasa bile bot hemen çalışabilsin
+  try {
+    const onbellek = JSON.parse(fs.readFileSync(GRUP_ONBELLEK, 'utf-8'));
+    if (onbellek.hedef) hedefGrupJid = onbellek.hedef;
+    for (const [j, a] of Object.entries(onbellek.kaynaklar || {})) dinlenenGruplar.set(j, a);
+    if (dinlenenGruplar.size) {
+      console.log(`📂 Gruplar önbellekten yüklendi: ${[...dinlenenGruplar.values()].join(', ')}`);
+    }
+  } catch { /* önbellek yok, ilk çalıştırma */ }
+
+  // WhatsApp grup listesi sorgusunu sık sorarsak "rate-overlimit" verir.
+  // Bu yüzden en fazla 10 dakikada bir sorgulanır (zorla=true hariç).
+  async function gruplariGuncelle(zorla = false) {
+    if (!zorla && Date.now() - sonGrupCekimi < 10 * 60 * 1000) return false;
+    sonGrupCekimi = Date.now();
     try {
       const groups = await sock.groupFetchAllParticipating();
       const yeniListe = new Map();
@@ -169,48 +311,99 @@ async function baslat() {
 
       if (!hedefGrupJid) console.warn('⚠️ Hedef grup bulunamadı! Grup adını kontrol edin.');
       if (dinlenenGruplar.size === 0) console.warn('⚠️ Dinlenecek kaynak grup bulunamadı!');
+
+      // Bulunanları diske yaz: yeniden başlatmada sorgu gerekmesin
+      try {
+        fs.writeFileSync(GRUP_ONBELLEK, JSON.stringify({
+          hedef: hedefGrupJid,
+          kaynaklar: Object.fromEntries(dinlenenGruplar)
+        }, null, 2));
+      } catch {}
+
+      console.log(`📡 Dinlenen gruplar: ${[...dinlenenGruplar.values()].join(', ') || '(yok)'}`);
+      return true;
     } catch (e) {
       console.error('Grup listesi güncellenirken hata:', e?.message || e);
-      if (hataFirlat) throw e;
+      return false;
     }
   }
 
-  // Grup adı değişirse ya da bot gruba eklenirse listeyi tazele
-  sock.ev.on('groups.upsert', () => gruplariGuncelle());
-  sock.ev.on('groups.update', () => gruplariGuncelle());
+  // Grup adı değişirse ya da bot gruba eklenirse: 2 dk bekle, sonra (sınır dahilinde) tazele
+  let grupOlayZamanlayici = null;
+  const grupOlayi = () => {
+    clearTimeout(grupOlayZamanlayici);
+    grupOlayZamanlayici = setTimeout(() => gruplariGuncelle(), 2 * 60 * 1000);
+  };
+  sock.ev.on('groups.upsert', grupOlayi);
+  sock.ev.on('groups.update', grupOlayi);
 
   sock.ev.on('connection.update', async (update) => {
     if (sock !== globalSock) return; // Eski soketten gelen olayları yok say
 
-    const { connection, lastDisconnect } = update;
+    const { connection, lastDisconnect, qr } = update;
+
+    // QR=1 ile başlatıldıysa QR'ı web sayfası için sakla
+    if (qr && process.env.QR === '1') {
+      sonQr = qr;
+      console.log(`[QR] Yeni QR hazır. Tarayıcıda açın: http://SUNUCU_IP:${PORT}${QR_YOLU}`);
+    }
+
+    // Sunucu eşleştirmeye hazır olduğunda "qr" gelir; kod tam bu anda istenmeli
+    if (qr && process.env.QR !== '1' && !sock.authState.creds.registered && !kodIstendi) {
+      kodIstendi = true;
+      try {
+        const kod = await sock.requestPairingCode(TELEFON_NUMARANIZ);
+        const okunakli = kod?.match(/.{1,4}/g)?.join('-') || kod;
+        console.log('\n========================================');
+        console.log(`🔑 EŞLEŞTİRME KODUNUZ: ${okunakli}`);
+        console.log('   (Yaklaşık 1 dakika geçerli. Loglarda daha yeni');
+        console.log('    bir kod çıkarsa EN SON kodu girin.)');
+        console.log('========================================\n');
+      } catch (hata) {
+        console.error('Eşleştirme kodu üretilirken hata oluştu:', hata?.message || hata);
+      }
+    }
 
     if (connection === 'open') {
       sonBaglantiDurumu = 'bagli';
+      sonQr = null;
       console.log('✅ WhatsApp Bağlantısı Başarılı!');
       await delay(3000);
 
-      // İlk grup çekimi başarısız olursa 3 kez dene
-      for (let deneme = 1; deneme <= 3; deneme++) {
-        try {
-          await gruplariGuncelle(true);
-          break;
-        } catch {
-          console.log(`[Uyarı] Grup listesi alınamadı, tekrar deneniyor (${deneme}/3)...`);
-          await delay(10000);
+      // Grup listesini çek; rate-overlimit olursa giderek uzayan aralıklarla tekrar dene
+      (async () => {
+        const beklemeler = [0, 2, 5, 15, 30]; // dakika
+        for (const dk of beklemeler) {
+          if (sock !== globalSock) return;
+          if (dk) {
+            console.log(`[Bilgi] Grup listesi ${dk} dakika sonra tekrar denenecek...`);
+            await delay(dk * 60 * 1000);
+          }
+          if (await gruplariGuncelle(true)) return;
         }
-      }
-      console.log(`📡 Dinlenen gruplar: ${[...dinlenenGruplar.values()].join(', ') || '(yok)'}`);
+        console.log('[Uyarı] Grup listesi alınamadı; 6 saatlik düzenli denemede tekrar denenecek.');
+      })();
 
-      // SAĞLIK KONTROLÜ: 5 dakikada bir WhatsApp'a gerçek bir sorgu at.
+      // Grup listesini 6 saatte bir tazele
+      zamanlayicilar.push(setInterval(() => gruplariGuncelle(true), 6 * 60 * 60 * 1000));
+
+      // SAĞLIK KONTROLÜ: 5 dakikada bir WhatsApp'a hafif bir "ping" gönder.
       // Cevap gelmezse bağlantı zombi demektir, zorla yeniden bağlan.
       let basarisizSayac = 0;
       zamanlayicilar.push(setInterval(async () => {
         try {
-          await Promise.race([gruplariGuncelle(true), zamanAsimi(30000)]);
+          await Promise.race([
+            sock.query({
+              tag: 'iq',
+              attrs: { to: 's.whatsapp.net', type: 'get', xmlns: 'w:p' },
+              content: [{ tag: 'ping', attrs: {} }]
+            }),
+            zamanAsimi(30000)
+          ]);
           basarisizSayac = 0;
-        } catch {
+        } catch (e) {
           basarisizSayac++;
-          console.log(`[Sağlık] Kontrol başarısız (${basarisizSayac}/2)`);
+          console.log(`[Sağlık] Kontrol başarısız (${basarisizSayac}/2): ${e?.message || e}`);
           if (basarisizSayac >= 2) {
             console.log('[Sağlık] Bağlantı yanıt vermiyor, yeniden başlatılıyor...');
             try { sock.end(new Error('Saglik kontrolu basarisiz')); } catch {}
@@ -268,22 +461,24 @@ async function baslat() {
     const bildirimMetni = `⚠️ *[GÜVENLİK AKSAKLIK BİLDİRİMİ]*\n📅 *Tarih:* ${tarih}\n⏰ *Saat:* ${saat}\n📍 *Grup:* ${kaynakGrupAdi}\n👤 *Bildiren:* ${gonderen}\n💬 *Açıklama:* ${metin || '(Görsel Bildirim)'}`;
 
     try {
-      if (medyalar.length === 0) {
+      // Uzun açıklamalar fotoğraf altında kesilebilir; 900 karakteri aşarsa ayrı mesaj olarak gönder
+      const ayriMetin = medyalar.length === 0 || bildirimMetni.length > 900;
+      if (ayriMetin) {
         await sock.sendMessage(hedefGrupJid, { text: bildirimMetni });
-      } else {
-        for (let i = 0; i < medyalar.length; i++) {
-          const item = medyalar[i];
-          const aciklama = (i === 0) ? bildirimMetni : undefined;
+        await delay(800);
+      }
+      for (let i = 0; i < medyalar.length; i++) {
+        const item = medyalar[i];
+        const aciklama = (!ayriMetin && i === 0) ? bildirimMetni : undefined;
 
-          if (item.tip === 'resim') {
-            await sock.sendMessage(hedefGrupJid, { image: item.buffer, caption: aciklama });
-          } else if (item.tip === 'video') {
-            await sock.sendMessage(hedefGrupJid, {
-              video: item.buffer, caption: aciklama, mimetype: item.mimetype || 'video/mp4'
-            });
-          }
-          await delay(800);
+        if (item.tip === 'resim') {
+          await sock.sendMessage(hedefGrupJid, { image: item.buffer, caption: aciklama });
+        } else if (item.tip === 'video') {
+          await sock.sendMessage(hedefGrupJid, {
+            video: item.buffer, caption: aciklama, mimetype: item.mimetype || 'video/mp4'
+          });
         }
+        await delay(800);
       }
       console.log(`✅ Bildirim iletildi: [${kaynakGrupAdi}] ${gonderen} (${medyalar.length} medya)`);
     } catch (sendErr) {
@@ -292,6 +487,32 @@ async function baslat() {
   }
 
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
+    // FİLTRE KOMUTLARI: sadece sizin numaranızdan, hedef grupta, "!" ile başlayan son 2 dakikalık mesajlar
+    for (const msg of messages) {
+      try {
+        if (!msg.message || !msg.key.fromMe) continue;
+        if (!hedefGrupJid || msg.key.remoteJid !== hedefGrupJid) continue;
+        const zaman = Number(msg.messageTimestamp || 0) * 1000;
+        if (Date.now() - zaman > 2 * 60 * 1000) continue;
+
+        let km = msg.message;
+        if (km.ephemeralMessage?.message) km = km.ephemeralMessage.message;
+        const kmetin = (km.conversation || km.extendedTextMessage?.text || '').trim();
+        if (!kmetin.startsWith('!')) continue;
+        if (islenenKomutlar.has(msg.key.id)) continue;
+        islenenKomutlar.add(msg.key.id);
+        if (islenenKomutlar.size > 500) islenenKomutlar.clear();
+
+        const cevap = filtreKomutu(kmetin);
+        if (cevap) {
+          await sock.sendMessage(hedefGrupJid, { text: cevap });
+          console.log(`[Filtre] Komut işlendi: ${kmetin}`);
+        }
+      } catch (e) {
+        console.error('Filtre komutu işlenirken hata:', e?.message || e);
+      }
+    }
+
     if (type !== 'notify') return;
 
     for (const msg of messages) {
@@ -353,7 +574,9 @@ async function baslat() {
               mimetype: m.videoMessage?.mimetype,
               zaman: Date.now()
             });
-            const guncelHavuz = eskiHavuz.filter(item => Date.now() - item.zaman < 120000);
+            const guncelHavuz = eskiHavuz
+              .filter(item => Date.now() - item.zaman < MEDYA_BEKLEME_MS)
+              .slice(-MAX_MEDYA);
             sonGelenMedyalar.set(takipAnahtari, guncelHavuz);
           }
         }
@@ -389,7 +612,7 @@ async function baslat() {
 
         if (kapiGirisCikisMi) continue;
 
-        const kelimeEslesti = TEMEL_KOKLER.some(kok =>
+        const kelimeEslesti = aktifKokler.some(kok =>
           orijinalMetin.includes(kok) || sadelestirilmisMetin.includes(kok)
         );
 
@@ -417,11 +640,16 @@ async function baslat() {
               gonderen,
               kaynakGrupAdi,
               medyalar: gonderilecekMedyalar,
-              timer: setTimeout(() => medyaPaketiniGonder(takipAnahtari), 3000)
+              timer: setTimeout(() => medyaPaketiniGonder(takipAnahtari), PAKET_BEKLEME_MS)
             });
           } else {
             clearTimeout(kuyruktakiPaket.timer);
-            if (metin && !kuyruktakiPaket.metin) kuyruktakiPaket.metin = metin;
+            // Peş peşe gelen metinleri kaybetme, alt alta ekle
+            if (metin && !kuyruktakiPaket.metin.includes(metin)) {
+              kuyruktakiPaket.metin = kuyruktakiPaket.metin
+                ? `${kuyruktakiPaket.metin}\n${metin}`
+                : metin;
+            }
             if (indirilenBuffer) {
               kuyruktakiPaket.medyalar.push({
                 tip: resimVar ? 'resim' : 'video',
@@ -429,7 +657,7 @@ async function baslat() {
                 mimetype: m.videoMessage?.mimetype
               });
             }
-            kuyruktakiPaket.timer = setTimeout(() => medyaPaketiniGonder(takipAnahtari), 3000);
+            kuyruktakiPaket.timer = setTimeout(() => medyaPaketiniGonder(takipAnahtari), PAKET_BEKLEME_MS);
           }
         }
       } catch (e) {
