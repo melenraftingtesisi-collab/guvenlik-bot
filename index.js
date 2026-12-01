@@ -121,6 +121,32 @@ let yenidenBaglanmaZamanlayici = null;
 let sonGrupCekimi = 0;
 let iletilenBildirimSayisi = 0; // günlük rapor için
 
+// --- KESİNTİ TAKİBİ ---
+// Bot en son ne zaman sağlıklı bağlıydı? Kesintiden sonra kaçan mesajları
+// telafi etmek ve gruba uyarı göndermek için diske kaydedilir.
+const DURUM_DOSYASI = 'durum.json';
+let durum = { sonCanli: 0, islenenIdler: [] };
+try { durum = { ...durum, ...JSON.parse(fs.readFileSync(DURUM_DOSYASI, 'utf-8')) }; } catch {}
+const islenenMesajlar = new Set(durum.islenenIdler || []);
+let telafiBaslangic = 0;      // bu zamandan sonraki geç gelen mesajlar da işlenir
+let ardisikHata = 0;          // art arda başarısız bağlantı denemesi sayısı
+
+function durumuKaydet() {
+  try {
+    durum.islenenIdler = [...islenenMesajlar].slice(-1000);
+    fs.writeFileSync(DURUM_DOSYASI, JSON.stringify(durum));
+  } catch {}
+}
+function canliIsaretle() {
+  durum.sonCanli = Date.now();
+  durumuKaydet();
+}
+function saatYaz(ms) {
+  return new Date(ms).toLocaleString('tr-TR', {
+    timeZone: 'Europe/Istanbul', day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit'
+  });
+}
+
 // --- FİLTRE YÖNETİMİ (WhatsApp komutlarıyla güncellenebilir) ---
 const FILTRE_DOSYASI = 'filtreler.json';
 const islenenKomutlar = new Set(); // aynı komut iki kez gelirse tekrar işlenmesin
@@ -368,8 +394,37 @@ async function baslat() {
     if (connection === 'open') {
       sonBaglantiDurumu = 'bagli';
       sonQr = null;
+      ardisikHata = 0;
       console.log('✅ WhatsApp Bağlantısı Başarılı!');
+
+      // Kesinti var mıydı? (son 24 saat içindeki kopukluklar telafi edilir)
+      const oncekiCanli = durum.sonCanli;
+      const simdiMs = Date.now();
+      if (oncekiCanli && simdiMs - oncekiCanli < 24 * 60 * 60 * 1000) {
+        telafiBaslangic = oncekiCanli - 60 * 1000;
+      }
+      canliIsaretle();
       await delay(3000);
+
+      if (oncekiCanli && simdiMs - oncekiCanli > 10 * 60 * 1000) {
+        const dk = Math.round((simdiMs - oncekiCanli) / 60000);
+        console.log(`[Kesinti] Bot yaklaşık ${dk} dakika bağlantısız kaldı.`);
+        setTimeout(async () => {
+          try {
+            let hedef = hedefGrupJid;
+            if (!hedef) { try { hedef = JSON.parse(fs.readFileSync(GRUP_ONBELLEK, 'utf-8')).hedef; } catch {} }
+            if (!hedef || sock !== globalSock) return;
+            await sock.sendMessage(hedef, {
+              text: `⚠️ *Bot bağlantı kesintisi*\n` +
+                    `🕐 ${saatYaz(oncekiCanli)} – ${saatYaz(simdiMs)} (yaklaşık ${dk} dk)\n` +
+                    `Bu sürede WhatsApp'ın geç teslim ettiği mesajlar şimdi işleniyor. ` +
+                    `Yine de kaynak grupları bu saat aralığı için kontrol etmeniz önerilir.`
+            });
+          } catch (e) {
+            console.error('Kesinti uyarısı gönderilemedi:', e?.message || e);
+          }
+        }, 20000);
+      }
 
       // Grup listesini çek; rate-overlimit olursa giderek uzayan aralıklarla tekrar dene
       (async () => {
@@ -402,6 +457,7 @@ async function baslat() {
             zamanAsimi(30000)
           ]);
           basarisizSayac = 0;
+          canliIsaretle();
         } catch (e) {
           basarisizSayac++;
           console.log(`[Sağlık] Kontrol başarısız (${basarisizSayac}/2): ${e?.message || e}`);
@@ -430,7 +486,11 @@ async function baslat() {
         console.log('⚠️ Başka bir yerde aynı oturum açıldı. 60 sn sonra tekrar denenecek.');
         yenidenBaglanmayiPlanla(60000);
       } else {
-        yenidenBaglanmayiPlanla(5000);
+        // Art arda başarısız denemelerde bekleme süresi 5 sn'den 5 dk'ya kadar uzar
+        ardisikHata++;
+        const bekleme = Math.min(5000 * 2 ** Math.min(ardisikHata - 1, 6), 5 * 60 * 1000);
+        if (ardisikHata > 1) console.log(`[Bilgi] ${ardisikHata}. başarısız deneme, ${Math.round(bekleme / 1000)} sn sonra tekrar denenecek.`);
+        yenidenBaglanmayiPlanla(bekleme);
       }
     }
   });
@@ -482,6 +542,7 @@ async function baslat() {
         await delay(800);
       }
       iletilenBildirimSayisi++;
+      canliIsaretle();
       console.log(`✅ Bildirim iletildi: [${kaynakGrupAdi}] ${gonderen} (${medyalar.length} medya)`);
     } catch (sendErr) {
       console.error('Mesaj/medya gönderilirken hata:', sendErr?.message || sendErr);
@@ -515,11 +576,27 @@ async function baslat() {
       }
     }
 
-    if (type !== 'notify') return;
-
     for (const msg of messages) {
       try {
         if (!msg.message || msg.key.fromMe) continue;
+
+        // Normal mesajlar "notify" ile gelir. Kesinti sonrasında WhatsApp'ın geç teslim
+        // ettiği mesajlar "append" olarak gelebilir: kesinti aralığındakileri de işle.
+        if (type !== 'notify') {
+          const zaman = Number(msg.messageTimestamp || 0) * 1000;
+          if (!telafiBaslangic || zaman < telafiBaslangic) continue;
+        }
+
+        // Aynı mesaj iki kez gelirse bir kez işle
+        const mesajId = msg.key.id;
+        if (mesajId) {
+          if (islenenMesajlar.has(mesajId)) continue;
+          islenenMesajlar.add(mesajId);
+          if (islenenMesajlar.size > 1500) {
+            const fazla = [...islenenMesajlar].slice(0, 500);
+            fazla.forEach(x => islenenMesajlar.delete(x));
+          }
+        }
 
         const remoteJid = msg.key.remoteJid || '';
 
