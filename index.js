@@ -157,6 +157,72 @@ function sadelestir(metin) {
     .replace(/ş/g, 's').replace(/ö/g, 'o').replace(/ç/g, 'c');
 }
 
+// --- ORTAK ŞABLON (GÜVENLİK OLAY / VUKUAT BİLDİRİMİ) ---
+// Alan adları biraz farklı yazılsa da tanınır. Değer aynı satırda ya da bir alt satırda olabilir.
+const SABLON_ALANLARI = [
+  ['nokta',    /^(proje\s*\/?\s*nokta\s*adi|proje\s*adi|nokta\s*adi|olay\s*yeri)\b/],
+  ['tarihSaat',/^tarih\s*\/\s*saat\b/],
+  ['tarih',    /^(olay\s*)?tarihi?\b/],
+  ['saat',     /^(olay\s*)?saati?\b/],
+  ['tur',      /^(olay\s*turu|konu)\b/],
+  ['personel', /^(bildirimi\s*yapan\s*personel|bildiren\s*personel|bildiren|guvenlik\s*gorevlisi)\b/],
+  ['ozet',     /^(olayin\s*ozeti|olay\s*ozeti|ozet|aciklama)\b/]
+];
+
+function sablonuAyristir(metin) {
+  if (!metin) return null;
+  const alanlar = {};   // alan adı → satır dizisi
+  const ek = [];        // alana ait olmayan serbest metin (özet yoksa özet olur)
+  let aktif = null;
+  let bulunan = 0;
+
+  for (const hamSatir of metin.split('\n')) {
+    // Emoji, yıldız ve baştaki işaretleri at
+    const satir = hamSatir.replace(/[*_~]/g, '').replace(/^[^\p{L}\p{N}(]+/u, '').trim();
+    if (!satir) {
+      if (aktif === 'ozet') alanlar.ozet.push('');
+      else if (ek.length) ek.push('');
+      continue;
+    }
+    // Tamamı parantez içindeki yönerge satırlarını atla: "(Ne oldu, nerede...)"
+    if (/^\(.*\)$/.test(satir)) continue;
+
+    const sade = sadelestir(satir);
+    const eslesen = SABLON_ALANLARI.find(([, re]) => re.test(sade));
+    const ikiNokta = satir.indexOf(':');
+
+    if (eslesen && (ikiNokta !== -1 || sade.length < 30)) {
+      aktif = eslesen[0];
+      bulunan++;
+      const deger = ikiNokta !== -1 ? satir.slice(ikiNokta + 1).trim() : '';
+      alanlar[aktif] = deger ? [deger] : [];
+    } else if (aktif === 'ozet') {
+      alanlar.ozet.push(satir);
+    } else if (aktif && alanlar[aktif].length === 0) {
+      // Değer bir alt satıra yazılmış: "Tarih / Saat" → "02.12.2026 05.20"
+      alanlar[aktif].push(satir);
+    } else if (aktif) {
+      ek.push(satir);   // ilk alandan önceki başlık satırları atlanır
+    }
+  }
+
+  // En az 3 alan tanındıysa şablon kabul et
+  if (bulunan < 3) return null;
+
+  const birlestir = (dizi) => (dizi || []).join('\n')
+    .replace(/\(\s*örn[^)]*\)/gi, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  const sonuc = {};
+  for (const [k, v] of Object.entries(alanlar)) sonuc[k] = birlestir(v);
+  const ekMetin = birlestir(ek);
+  if (ekMetin) sonuc.ozet = sonuc.ozet ? `${sonuc.ozet}\n\n${ekMetin}` : ekMetin;
+  if (!sonuc.tarihSaat && (sonuc.tarih || sonuc.saat)) {
+    sonuc.tarihSaat = [sonuc.tarih, sonuc.saat].filter(Boolean).join(' – ');
+  }
+  return sonuc;
+}
+
 let aktifKokler = (() => {
   try {
     const liste = JSON.parse(fs.readFileSync(FILTRE_DOSYASI, 'utf-8'));
@@ -519,7 +585,19 @@ async function baslat() {
       timeZone: 'Europe/Istanbul', hour: '2-digit', minute: '2-digit'
     });
 
-    const bildirimMetni = `⚠️ *[GÜVENLİK AKSAKLIK BİLDİRİMİ]*\n📅 *Tarih:* ${tarih}\n⏰ *Saat:* ${saat}\n📍 *Grup:* ${kaynakGrupAdi}\n👤 *Bildiren:* ${gonderen}\n💬 *Açıklama:* ${metin || '(Görsel Bildirim)'}`;
+    const sablon = sablonuAyristir(metin);
+    let bildirimMetni;
+    if (sablon) {
+      const satirlar = ['⚠️ *[GÜVENLİK AKSAKLIK BİLDİRİMİ]*', `📍 *Grup:* ${kaynakGrupAdi}`];
+      if (sablon.nokta) satirlar.push(`📌 *Nokta:* ${sablon.nokta}`);
+      satirlar.push(`📅 *Tarih / Saat:* ${sablon.tarihSaat || `${tarih} – ${saat}`}`);
+      if (sablon.tur) satirlar.push(`📂 *Olay Türü:* ${sablon.tur}`);
+      satirlar.push(`👮‍♂️ *Bildiren:* ${sablon.personel || gonderen}`);
+      if (sablon.ozet) satirlar.push(`📝 *Özet:* ${sablon.ozet}`);
+      bildirimMetni = satirlar.join('\n');
+    } else {
+      bildirimMetni = `⚠️ *[GÜVENLİK AKSAKLIK BİLDİRİMİ]*\n📅 *Tarih:* ${tarih}\n⏰ *Saat:* ${saat}\n📍 *Grup:* ${kaynakGrupAdi}\n👤 *Bildiren:* ${gonderen}\n💬 *Açıklama:* ${metin || '(Görsel Bildirim)'}`;
+    }
 
     try {
       // Uzun açıklamalar fotoğraf altında kesilebilir; 900 karakteri aşarsa ayrı mesaj olarak gönder
@@ -662,7 +740,10 @@ async function baslat() {
 
         if (!metin && !medyaVar) continue;
 
-        const orijinalMetin = metin.toLocaleLowerCase('tr-TR');
+        // Şablonlu mesajlarda sadece "Olay Türü" ve "Olayın Özeti" alanlarına bakılır
+        const sablon = sablonuAyristir(metin);
+        const aranacakMetin = sablon ? `${sablon.tur || ''}\n${sablon.ozet || ''}` : metin;
+        const orijinalMetin = aranacakMetin.toLocaleLowerCase('tr-TR');
         const sadelestirilmisMetin = orijinalMetin
           .replace(/ı/g, 'i')
           .replace(/ğ/g, 'g')
@@ -671,7 +752,7 @@ async function baslat() {
           .replace(/ö/g, 'o')
           .replace(/ç/g, 'c');
 
-        const kapiGirisCikisMi = (
+        const kapiGirisCikisMi = !sablon && (
           orijinalMetin.includes('yaya giriş') || orijinalMetin.includes('yaya giris') ||
           orijinalMetin.includes('araç giriş') || orijinalMetin.includes('arac giris') ||
           orijinalMetin.includes('çıkış yapmıştır') || orijinalMetin.includes('cikis yapmistir') ||
