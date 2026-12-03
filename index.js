@@ -130,6 +130,7 @@ try { durum = { ...durum, ...JSON.parse(fs.readFileSync(DURUM_DOSYASI, 'utf-8'))
 const islenenMesajlar = new Set(durum.islenenIdler || []);
 let telafiBaslangic = 0;      // bu zamandan sonraki geç gelen mesajlar da işlenir
 let ardisikHata = 0;          // art arda başarısız bağlantı denemesi sayısı
+const okunamayanUyarilar = new Set();
 
 function durumuKaydet() {
   try {
@@ -656,6 +657,30 @@ async function baslat() {
 
     for (const msg of messages) {
       try {
+        // İZLEME: dinlenen gruptan gelen ama içeriği okunamayan (şifresi çözülemeyen) mesaj
+        const gJid = msg.key?.remoteJid || '';
+        if (!msg.key?.fromMe && dinlenenGruplar.has(gJid) && !msg.message) {
+          const grupAdiO = dinlenenGruplar.get(gJid);
+          const kisi = msg.pushName || (msg.key.participant || '').split('@')[0] || 'bilinmeyen kişi';
+          const zamanO = Number(msg.messageTimestamp || 0) * 1000 || Date.now();
+          console.log(`[Okunamadı] ${grupAdiO} | ${kisi} | tür=${type} | ${msg.messageStubParameters?.join(' ') || msg.messageStubType || ''}`);
+          const okunamayanId = msg.key.id;
+          // Kütüphane göndericiden mesajı tekrar ister; 2 dk içinde gelmezse uyar
+          if (type === 'notify' && okunamayanId && !okunamayanUyarilar.has(okunamayanId)) {
+            okunamayanUyarilar.add(okunamayanId);
+            setTimeout(async () => {
+              try {
+                if (islenenMesajlar.has(okunamayanId) || !hedefGrupJid) return;
+                await sock.sendMessage(hedefGrupJid, {
+                  text: `⚠️ *Okunamayan mesaj*\n📍 ${grupAdiO}\n👤 ${kisi}\n🕐 ${saatYaz(zamanO)}\n` +
+                        `Bot bu mesajın içeriğini okuyamadı. Arıza bildirimi olabilir, lütfen grubu kontrol edin.`
+                });
+              } catch (e) { console.error('Okunamayan mesaj uyarısı gönderilemedi:', e?.message || e); }
+            }, 2 * 60 * 1000);
+          }
+          continue;
+        }
+
         if (!msg.message || msg.key.fromMe) continue;
 
         // Normal mesajlar "notify" ile gelir. Kesinti sonrasında WhatsApp'ın geç teslim
@@ -777,6 +802,9 @@ async function baslat() {
         );
 
         const kuyruktakiPaket = medyaKuyrugu.get(takipAnahtari);
+
+        // İZLEME: dinlenen gruplardan gelen her mesaj kısaca loglanır
+        console.log(`[Gelen] ${dinlenenGruplar.get(remoteJid)} | ${msg.pushName || '-'} | ${medyaVar ? 'medya' : 'metin'}${sablon ? ' | şablon' : ''} | ${kelimeEslesti ? 'EŞLEŞTİ' : 'eşleşmedi'} | ${metin.replace(/\s+/g, ' ').slice(0, 60)}`);
 
         if (kelimeEslesti || kuyruktakiPaket) {
           const gonderen = msg.pushName || 'Görevli';
