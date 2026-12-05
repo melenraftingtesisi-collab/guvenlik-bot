@@ -135,8 +135,10 @@ const okunamayanUyarilar = new Set();
 let sonGelenZaman = Date.now();
 let alinanMesajSayisi = 0;
 let sessizlikAlarmiGonderildi = false;
+let sessizlikReferans = Date.now(); // gece saatleri sayılmaz, sabah 08:00'de sıfırlanır
 function mesajGeldiIsaretle() {
   sonGelenZaman = Date.now();
+  sessizlikReferans = Date.now();
   alinanMesajSayisi++;
   sessizlikAlarmiGonderildi = false;
 }
@@ -717,6 +719,9 @@ async function baslat() {
         if (hedefGrupJid && remoteJid === hedefGrupJid) continue;
         if (!dinlenenGruplar.has(remoteJid)) continue;
 
+        // Gruptan mesaj geldi: türü ne olursa olsun say (sessizlik alarmı ve sabah raporu için)
+        mesajGeldiIsaretle();
+
         let m = msg.message;
         if (m.editedMessage?.message) m = m.editedMessage.message;
         if (m.protocolMessage?.editedMessage) m = m.protocolMessage.editedMessage;
@@ -814,7 +819,6 @@ async function baslat() {
         const kuyruktakiPaket = medyaKuyrugu.get(takipAnahtari);
 
         // İZLEME: dinlenen gruplardan gelen her mesaj kısaca loglanır
-        mesajGeldiIsaretle();
         console.log(`[Gelen] ${dinlenenGruplar.get(remoteJid)} | ${msg.pushName || '-'} | ${medyaVar ? 'medya' : 'metin'}${sablon ? ' | şablon' : ''} | ${kelimeEslesti ? 'EŞLEŞTİ' : 'eşleşmedi'} | ${metin.replace(/\s+/g, ' ').slice(0, 60)}`);
 
         if (kelimeEslesti || kuyruktakiPaket) {
@@ -873,9 +877,13 @@ const SESSIZLIK_SINIRI_MS = 2 * 60 * 60 * 1000;
 setInterval(async () => {
   try {
     const saat = Number(new Date().toLocaleString('en-GB', { timeZone: 'Europe/Istanbul', hour: '2-digit', hour12: false }));
-    if (saat < 8 || saat >= 22) return;
+    if (saat < 8 || saat >= 22) {
+      // Gece sessizliği normaldir: sayaç sabah 08:00'den itibaren işlemeye başlar
+      sessizlikReferans = Date.now();
+      return;
+    }
     if (sessizlikAlarmiGonderildi) return;
-    if (Date.now() - sonGelenZaman < SESSIZLIK_SINIRI_MS) return;
+    if (Date.now() - sessizlikReferans < SESSIZLIK_SINIRI_MS) return;
     if (sonBaglantiDurumu !== 'bagli' || !globalSock) return;
     let hedef = null;
     try { hedef = JSON.parse(fs.readFileSync(GRUP_ONBELLEK, 'utf-8')).hedef; } catch {}
