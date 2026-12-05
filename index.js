@@ -131,6 +131,15 @@ const islenenMesajlar = new Set(durum.islenenIdler || []);
 let telafiBaslangic = 0;      // bu zamandan sonraki geç gelen mesajlar da işlenir
 let ardisikHata = 0;          // art arda başarısız bağlantı denemesi sayısı
 const okunamayanUyarilar = new Set();
+// Sessizlik alarmı: gruplardan en son ne zaman mesaj geldi?
+let sonGelenZaman = Date.now();
+let alinanMesajSayisi = 0;
+let sessizlikAlarmiGonderildi = false;
+function mesajGeldiIsaretle() {
+  sonGelenZaman = Date.now();
+  alinanMesajSayisi++;
+  sessizlikAlarmiGonderildi = false;
+}
 
 function durumuKaydet() {
   try {
@@ -663,6 +672,7 @@ async function baslat() {
           const grupAdiO = dinlenenGruplar.get(gJid);
           const kisi = msg.pushName || (msg.key.participant || '').split('@')[0] || 'bilinmeyen kişi';
           const zamanO = Number(msg.messageTimestamp || 0) * 1000 || Date.now();
+          mesajGeldiIsaretle();
           console.log(`[Okunamadı] ${grupAdiO} | ${kisi} | tür=${type} | ${msg.messageStubParameters?.join(' ') || msg.messageStubType || ''}`);
           const okunamayanId = msg.key.id;
           // Kütüphane göndericiden mesajı tekrar ister; 2 dk içinde gelmezse uyar
@@ -804,6 +814,7 @@ async function baslat() {
         const kuyruktakiPaket = medyaKuyrugu.get(takipAnahtari);
 
         // İZLEME: dinlenen gruplardan gelen her mesaj kısaca loglanır
+        mesajGeldiIsaretle();
         console.log(`[Gelen] ${dinlenenGruplar.get(remoteJid)} | ${msg.pushName || '-'} | ${medyaVar ? 'medya' : 'metin'}${sablon ? ' | şablon' : ''} | ${kelimeEslesti ? 'EŞLEŞTİ' : 'eşleşmedi'} | ${metin.replace(/\s+/g, ' ').slice(0, 60)}`);
 
         if (kelimeEslesti || kuyruktakiPaket) {
@@ -856,6 +867,33 @@ async function baslat() {
   });
 }
 
+// --- SESSİZLİK ALARMI ---
+// Gündüz (08:00-22:00) 2 saat boyunca gruplardan hiç mesaj gelmezse hedef gruba uyarı gönderir.
+const SESSIZLIK_SINIRI_MS = 2 * 60 * 60 * 1000;
+setInterval(async () => {
+  try {
+    const saat = Number(new Date().toLocaleString('en-GB', { timeZone: 'Europe/Istanbul', hour: '2-digit', hour12: false }));
+    if (saat < 8 || saat >= 22) return;
+    if (sessizlikAlarmiGonderildi) return;
+    if (Date.now() - sonGelenZaman < SESSIZLIK_SINIRI_MS) return;
+    if (sonBaglantiDurumu !== 'bagli' || !globalSock) return;
+    let hedef = null;
+    try { hedef = JSON.parse(fs.readFileSync(GRUP_ONBELLEK, 'utf-8')).hedef; } catch {}
+    if (!hedef) return;
+
+    const dk = Math.round((Date.now() - sonGelenZaman) / 60000);
+    await globalSock.sendMessage(hedef, {
+      text: `⚠️ *Bot mesaj almıyor*\n` +
+            `Son ${dk} dakikadır kaynak gruplardan hiç mesaj gelmedi (son mesaj: ${saatYaz(sonGelenZaman)}).\n` +
+            `Bu süre içinde yazılan arıza bildirimleri iletilmemiş olabilir. Botun yeniden eşleştirilmesi gerekebilir.`
+    });
+    sessizlikAlarmiGonderildi = true;
+    console.log(`[Alarm] ${dk} dakikadır mesaj gelmiyor, uyarı gönderildi.`);
+  } catch (e) {
+    console.error('Sessizlik alarmı gönderilemedi:', e?.message || e);
+  }
+}, 5 * 60 * 1000);
+
 // --- GÜNLÜK "BOT AKTİF" MESAJI (her sabah 08:00, İstanbul saati) ---
 const GUNLUK_SAAT = '08:00';
 const GUNLUK_DOSYA = 'son-gunluk-mesaj.txt';
@@ -877,8 +915,12 @@ setInterval(async () => {
     if (!hedef) return;
 
     await globalSock.sendMessage(hedef, {
-      text: `✅ *Güvenlik botu aktif*\n📅 ${bugun}\n📨 Son rapordan bu yana iletilen bildirim: ${iletilenBildirimSayisi}`
+      text: `✅ *Güvenlik botu aktif*\n📅 ${bugun}\n` +
+            `📥 Gruplardan alınan mesaj: ${alinanMesajSayisi}\n` +
+            `📨 İletilen bildirim: ${iletilenBildirimSayisi}\n` +
+            `_(Sayılar son rapordan bu yana)_`
     });
+    alinanMesajSayisi = 0;
     fs.writeFileSync(GUNLUK_DOSYA, bugun);
     iletilenBildirimSayisi = 0;
     console.log('[Günlük] Bot aktif mesajı gönderildi.');
