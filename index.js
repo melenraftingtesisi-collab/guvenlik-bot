@@ -364,8 +364,13 @@ async function baslat() {
     connectTimeoutMs: 60000,
     keepAliveIntervalMs: 25000,
     syncFullHistory: false,
-    markOnlineOnConnect: false, // Telefonunuza bildirim gelmeye devam etsin
-    shouldIgnoreJid: (jid) => jid.includes('broadcast') || jid.includes('newsletter')
+    markOnlineOnConnect: false // Telefonunuza bildirim gelmeye devam etsin
+    // NOT: shouldIgnoreJid KULLANILMIYOR. Durum (status@broadcast) mesajlarını yok saymak,
+    // kütüphanenin bu mesajları WhatsApp'a "reddedildi" (nack) olarak bildirmesine yol açıyor.
+    // WhatsApp da bağlantıyı "Stream Errored (ack)" ile kesip aynı mesajı tekrar tekrar
+    // göndermeye çalışıyor; bu sırada kuyruktaki grup mesajları bota hiç ulaşmıyordu.
+    // Durum ve kanal mesajları artık normal alınıyor, aşağıdaki işleyici zaten
+    // sadece dinlenen grupları işliyor.
   });
 
   globalSock = sock;
