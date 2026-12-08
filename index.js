@@ -128,7 +128,6 @@ const DURUM_DOSYASI = 'durum.json';
 let durum = { sonCanli: 0, islenenIdler: [] };
 try { durum = { ...durum, ...JSON.parse(fs.readFileSync(DURUM_DOSYASI, 'utf-8')) }; } catch {}
 const islenenMesajlar = new Set(durum.islenenIdler || []);
-let telafiBaslangic = 0;      // bu zamandan sonraki geç gelen mesajlar da işlenir
 let ardisikHata = 0;          // art arda başarısız bağlantı denemesi sayısı
 const okunamayanUyarilar = new Set();
 // Sessizlik alarmı: gruplardan en son ne zaman mesaj geldi?
@@ -145,13 +144,19 @@ function mesajGeldiIsaretle() {
 
 function durumuKaydet() {
   try {
-    durum.islenenIdler = [...islenenMesajlar].slice(-1000);
+    durum.islenenIdler = [...islenenMesajlar].slice(-3000);
     fs.writeFileSync(DURUM_DOSYASI, JSON.stringify(durum));
   } catch {}
 }
 function canliIsaretle() {
   durum.sonCanli = Date.now();
   durumuKaydet();
+}
+// WhatsApp zaman damgası sayı ya da Long nesnesi olabilir; her durumda milisaniyeye çevir
+function zamanMs(ts) {
+  if (!ts) return 0;
+  const n = typeof ts === 'object' ? Number(ts.toString()) : Number(ts);
+  return Number.isFinite(n) ? n * 1000 : 0;
 }
 function saatYaz(ms) {
   return new Date(ms).toLocaleString('tr-TR', {
@@ -342,6 +347,15 @@ function zamanAsimi(ms) {
 }
 
 async function baslat() {
+  try {
+    await baslatIc();
+  } catch (e) {
+    console.error('Başlatma hatası, 15 sn sonra tekrar denenecek:', e?.message || e);
+    yenidenBaglanmayiPlanla(15000);
+  }
+}
+
+async function baslatIc() {
   zamanlayicilariTemizle();
 
   const { state, saveCreds } = await useMultiFileAuthState(AUTH_KLASORU);
@@ -375,6 +389,30 @@ async function baslat() {
 
   globalSock = sock;
   sock.ev.on('creds.update', saveCreds);
+
+  // DURUM (STORY) ONAYI: WhatsApp son dönemde durum paylaşımlarını "status" etiketli ayrı
+  // bir düğümle göndermeye başladı. Kütüphanede bunu karşılayan bir işleyici yok, yani bu
+  // düğümler hiç onaylanmıyor. WhatsApp onaylanmamış düğümler biriktiğinde yeni mesaj
+  // göndermeyi bırakıyor ve bir süre sonra bağlantıyı "Stream Errored (ack)" ile kesiyordu.
+  // Burada bu düğümleri sadece onaylıyoruz; içerikleriyle ilgilenmiyoruz.
+  let durumOnaySayisi = 0;
+  sock.ws?.on?.('CB:status', async (node) => {
+    try {
+      if (!node?.attrs?.id || !node?.attrs?.from) return;
+      // WhatsApp Web'in onay biçimi: <ack id=".." to=".." class="status" type=".."/>
+      const attrs = { id: node.attrs.id, to: node.attrs.from, class: node.tag };
+      if (node.attrs.participant) attrs.participant = node.attrs.participant;
+      if (node.attrs.recipient) attrs.recipient = node.attrs.recipient;
+      if (node.attrs.type) attrs.type = node.attrs.type;
+      await sock.sendNode({ tag: 'ack', attrs });
+      durumOnaySayisi++;
+      if (durumOnaySayisi <= 3 || durumOnaySayisi % 50 === 0) {
+        console.log(`[Durum] Durum paylaşımı onaylandı (bu bağlantıda toplam ${durumOnaySayisi}).`);
+      }
+    } catch (e) {
+      console.error('Durum onayı gönderilemedi:', e?.message || e);
+    }
+  });
 
   let kodIstendi = false;
 
@@ -441,6 +479,7 @@ async function baslat() {
   // Grup adı değişirse ya da bot gruba eklenirse: 2 dk bekle, sonra (sınır dahilinde) tazele
   let grupOlayZamanlayici = null;
   const grupOlayi = () => {
+    if (sock !== globalSock) return; // eski bağlantının olayı
     clearTimeout(grupOlayZamanlayici);
     grupOlayZamanlayici = setTimeout(() => gruplariGuncelle(), 2 * 60 * 1000);
   };
@@ -483,9 +522,6 @@ async function baslat() {
       // Kesinti var mıydı? (son 24 saat içindeki kopukluklar telafi edilir)
       const oncekiCanli = durum.sonCanli;
       const simdiMs = Date.now();
-      if (oncekiCanli && simdiMs - oncekiCanli < 24 * 60 * 60 * 1000) {
-        telafiBaslangic = oncekiCanli - 60 * 1000;
-      }
       canliIsaretle();
       await delay(3000);
 
@@ -578,69 +614,88 @@ async function baslat() {
     }
   });
 
-  async function medyaPaketiniGonder(anahtar) {
+  // Zamanlayıcı dolunca paket kuyruktan ALINIR. Gönderim sürerken aynı kişiden gelen yeni
+  // mesajlar yeni bir paket açar; böylece gönderim bitince yeni mesajlar silinmez.
+  function medyaPaketiniGonder(anahtar) {
     const paket = medyaKuyrugu.get(anahtar);
     if (!paket) return;
+    medyaKuyrugu.delete(anahtar);
+    clearTimeout(paket.timer);
+    paket.ilerleme = 0; // başarıyla gönderilen adım sayısı (tekrar denemede atlanır)
+    paketiGonder(paket, 1);
+  }
+
+  async function paketiGonder(paket, deneme) {
+    const tekrarDene = (neden) => {
+      if (deneme < 20) {
+        setTimeout(() => paketiGonder(paket, deneme + 1), 15000);
+      } else {
+        console.error(`❌ Bildirim 5 dakika boyunca gönderilemedi (${neden}): [${paket.kaynakGrupAdi}] ${paket.gonderen}`);
+      }
+    };
+
+    // Bağlantı yenilenmiş olabilir: her zaman en güncel soketi kullan
+    const aktifSock = globalSock;
+    if (sonBaglantiDurumu !== 'bagli' || !aktifSock) return tekrarDene('bağlantı yok');
 
     if (!hedefGrupJid) {
-      await gruplariGuncelle();
-      if (!hedefGrupJid) {
-        console.error('❌ Hedef grup bulunamadığı için bildirim gönderilemedi.');
-        medyaKuyrugu.delete(anahtar);
-        return;
-      }
+      try { hedefGrupJid = JSON.parse(fs.readFileSync(GRUP_ONBELLEK, 'utf-8')).hedef || null; } catch {}
     }
-    medyaKuyrugu.delete(anahtar);
+    if (!hedefGrupJid) {
+      await gruplariGuncelle();
+      if (!hedefGrupJid) return tekrarDene('hedef grup bulunamadı');
+    }
 
     const { metin, gonderen, kaynakGrupAdi, medyalar } = paket;
 
-    const simdi = new Date();
-    const tarih = simdi.toLocaleDateString('tr-TR', {
-      timeZone: 'Europe/Istanbul', day: '2-digit', month: '2-digit', year: 'numeric'
-    });
-    const saat = simdi.toLocaleTimeString('tr-TR', {
-      timeZone: 'Europe/Istanbul', hour: '2-digit', minute: '2-digit'
-    });
-
-    const sablon = sablonuAyristir(metin);
-    let bildirimMetni;
-    if (sablon) {
-      const satirlar = ['⚠️ *[GÜVENLİK AKSAKLIK BİLDİRİMİ]*', `📍 *Grup:* ${kaynakGrupAdi}`];
-      if (sablon.nokta) satirlar.push(`📌 *Nokta:* ${sablon.nokta}`);
-      satirlar.push(`📅 *Tarih / Saat:* ${sablon.tarihSaat || `${tarih} – ${saat}`}`);
-      if (sablon.tur) satirlar.push(`📂 *Olay Türü:* ${sablon.tur}`);
-      satirlar.push(`👮‍♂️ *Bildiren:* ${sablon.personel || gonderen}`);
-      if (sablon.ozet) satirlar.push(`📝 *Özet:* ${sablon.ozet}`);
-      bildirimMetni = satirlar.join('\n');
-    } else {
-      bildirimMetni = `⚠️ *[GÜVENLİK AKSAKLIK BİLDİRİMİ]*\n📅 *Tarih:* ${tarih}\n⏰ *Saat:* ${saat}\n📍 *Grup:* ${kaynakGrupAdi}\n👤 *Bildiren:* ${gonderen}\n💬 *Açıklama:* ${metin || '(Görsel Bildirim)'}`;
+    // Bildirim metni ilk denemede bir kez oluşturulur; tekrar denemelerde aynısı kullanılır
+    if (!paket.bildirimMetni) {
+      const simdi = new Date();
+      const tarih = simdi.toLocaleDateString('tr-TR', {
+        timeZone: 'Europe/Istanbul', day: '2-digit', month: '2-digit', year: 'numeric'
+      });
+      const saat = simdi.toLocaleTimeString('tr-TR', {
+        timeZone: 'Europe/Istanbul', hour: '2-digit', minute: '2-digit'
+      });
+      const sablon = sablonuAyristir(metin);
+      if (sablon) {
+        const satirlar = ['⚠️ *[GÜVENLİK AKSAKLIK BİLDİRİMİ]*', `📍 *Grup:* ${kaynakGrupAdi}`];
+        if (sablon.nokta) satirlar.push(`📌 *Nokta:* ${sablon.nokta}`);
+        satirlar.push(`📅 *Tarih / Saat:* ${sablon.tarihSaat || `${tarih} – ${saat}`}`);
+        if (sablon.tur) satirlar.push(`📂 *Olay Türü:* ${sablon.tur}`);
+        satirlar.push(`👮‍♂️ *Bildiren:* ${sablon.personel || gonderen}`);
+        if (sablon.ozet) satirlar.push(`📝 *Özet:* ${sablon.ozet}`);
+        paket.bildirimMetni = satirlar.join('\n');
+      } else {
+        paket.bildirimMetni = `⚠️ *[GÜVENLİK AKSAKLIK BİLDİRİMİ]*\n📅 *Tarih:* ${tarih}\n⏰ *Saat:* ${saat}\n📍 *Grup:* ${kaynakGrupAdi}\n👤 *Bildiren:* ${gonderen}\n💬 *Açıklama:* ${metin || '(Görsel Bildirim)'}`;
+      }
     }
+    const bildirimMetni = paket.bildirimMetni;
+
+    // Gönderim adımları: (varsa) ayrı metin, ardından her medya.
+    // Uzun açıklamalar fotoğraf altında kesilebilir; 900 karakteri aşarsa ayrı mesaj olarak gider.
+    const ayriMetin = medyalar.length === 0 || bildirimMetni.length > 900;
+    const adimlar = [];
+    if (ayriMetin) adimlar.push({ text: bildirimMetni });
+    medyalar.forEach((item, i) => {
+      const aciklama = (!ayriMetin && i === 0) ? bildirimMetni : undefined;
+      if (item.tip === 'resim') adimlar.push({ image: item.buffer, caption: aciklama });
+      else if (item.tip === 'video') adimlar.push({ video: item.buffer, caption: aciklama, mimetype: item.mimetype || 'video/mp4' });
+    });
 
     try {
-      // Uzun açıklamalar fotoğraf altında kesilebilir; 900 karakteri aşarsa ayrı mesaj olarak gönder
-      const ayriMetin = medyalar.length === 0 || bildirimMetni.length > 900;
-      if (ayriMetin) {
-        await sock.sendMessage(hedefGrupJid, { text: bildirimMetni });
-        await delay(800);
-      }
-      for (let i = 0; i < medyalar.length; i++) {
-        const item = medyalar[i];
-        const aciklama = (!ayriMetin && i === 0) ? bildirimMetni : undefined;
-
-        if (item.tip === 'resim') {
-          await sock.sendMessage(hedefGrupJid, { image: item.buffer, caption: aciklama });
-        } else if (item.tip === 'video') {
-          await sock.sendMessage(hedefGrupJid, {
-            video: item.buffer, caption: aciklama, mimetype: item.mimetype || 'video/mp4'
-          });
-        }
+      // Önceki denemede gönderilmiş adımları atla: aynı fotoğraf/metin iki kez gitmesin
+      for (let i = paket.ilerleme; i < adimlar.length; i++) {
+        await aktifSock.sendMessage(hedefGrupJid, adimlar[i]);
+        paket.ilerleme = i + 1;
         await delay(800);
       }
       iletilenBildirimSayisi++;
       canliIsaretle();
-      console.log(`✅ Bildirim iletildi: [${kaynakGrupAdi}] ${gonderen} (${medyalar.length} medya)`);
+      console.log(`✅ Bildirim iletildi: [${kaynakGrupAdi}] ${gonderen} (${medyalar.length} medya)${deneme > 1 ? ` (${deneme}. denemede)` : ''}`);
     } catch (sendErr) {
-      console.error('Mesaj/medya gönderilirken hata:', sendErr?.message || sendErr);
+      console.error(`Bildirim gönderilemedi (deneme ${deneme}, ${paket.ilerleme}/${adimlar.length} adım gitti):`, sendErr?.message || sendErr);
+      tekrarDene('gönderim hatası');
     }
   }
 
@@ -650,8 +705,8 @@ async function baslat() {
       try {
         if (!msg.message || !msg.key.fromMe) continue;
         if (!hedefGrupJid || msg.key.remoteJid !== hedefGrupJid) continue;
-        const zaman = Number(msg.messageTimestamp || 0) * 1000;
-        if (Date.now() - zaman > 2 * 60 * 1000) continue;
+        const zaman = zamanMs(msg.messageTimestamp);
+        if (!zaman || Date.now() - zaman > 30 * 60 * 1000) continue;
 
         let km = msg.message;
         if (km.ephemeralMessage?.message) km = km.ephemeralMessage.message;
@@ -678,7 +733,7 @@ async function baslat() {
         if (!msg.key?.fromMe && dinlenenGruplar.has(gJid) && !msg.message) {
           const grupAdiO = dinlenenGruplar.get(gJid);
           const kisi = msg.pushName || (msg.key.participant || '').split('@')[0] || 'bilinmeyen kişi';
-          const zamanO = Number(msg.messageTimestamp || 0) * 1000 || Date.now();
+          const zamanO = zamanMs(msg.messageTimestamp) || Date.now();
           mesajGeldiIsaretle();
           console.log(`[Okunamadı] ${grupAdiO} | ${kisi} | tür=${type} | ${msg.messageStubParameters?.join(' ') || msg.messageStubType || ''}`);
           const okunamayanId = msg.key.id;
@@ -687,8 +742,8 @@ async function baslat() {
             okunamayanUyarilar.add(okunamayanId);
             setTimeout(async () => {
               try {
-                if (islenenMesajlar.has(okunamayanId) || !hedefGrupJid) return;
-                await sock.sendMessage(hedefGrupJid, {
+                if (islenenMesajlar.has(okunamayanId) || !hedefGrupJid || !globalSock) return;
+                await globalSock.sendMessage(hedefGrupJid, {
                   text: `⚠️ *Okunamayan mesaj*\n📍 ${grupAdiO}\n👤 ${kisi}\n🕐 ${saatYaz(zamanO)}\n` +
                         `Bot bu mesajın içeriğini okuyamadı. Arıza bildirimi olabilir, lütfen grubu kontrol edin.`
                 });
@@ -702,20 +757,11 @@ async function baslat() {
 
         // Normal mesajlar "notify" ile gelir. Kesinti sonrasında WhatsApp'ın geç teslim
         // ettiği mesajlar "append" olarak gelebilir: kesinti aralığındakileri de işle.
+        // Geç teslim edilen mesajlar ("append"): son 12 saat içindeyse işlenir.
+        // Tekrarlar aşağıdaki kimlik kontrolüyle engellenir.
         if (type !== 'notify') {
-          const zaman = Number(msg.messageTimestamp || 0) * 1000;
-          if (!telafiBaslangic || zaman < telafiBaslangic) continue;
-        }
-
-        // Aynı mesaj iki kez gelirse bir kez işle
-        const mesajId = msg.key.id;
-        if (mesajId) {
-          if (islenenMesajlar.has(mesajId)) continue;
-          islenenMesajlar.add(mesajId);
-          if (islenenMesajlar.size > 1500) {
-            const fazla = [...islenenMesajlar].slice(0, 500);
-            fazla.forEach(x => islenenMesajlar.delete(x));
-          }
+          const zaman = zamanMs(msg.messageTimestamp);
+          if (!zaman || Date.now() - zaman > 12 * 60 * 60 * 1000) continue;
         }
 
         const remoteJid = msg.key.remoteJid || '';
@@ -724,22 +770,37 @@ async function baslat() {
         if (hedefGrupJid && remoteJid === hedefGrupJid) continue;
         if (!dinlenenGruplar.has(remoteJid)) continue;
 
+        // Aynı mesaj iki kez gelirse bir kez işle (sadece dinlenen grupların mesajları tutulur)
+        const mesajId = msg.key.id;
+        if (mesajId) {
+          if (islenenMesajlar.has(mesajId)) continue;
+          islenenMesajlar.add(mesajId);
+          if (islenenMesajlar.size > 5000) {
+            const fazla = [...islenenMesajlar].slice(0, 1000);
+            fazla.forEach(x => islenenMesajlar.delete(x));
+          }
+        }
+
         // Gruptan mesaj geldi: türü ne olursa olsun say (sessizlik alarmı ve sabah raporu için)
         mesajGeldiIsaretle();
 
         let m = msg.message;
-        if (m.editedMessage?.message) m = m.editedMessage.message;
-        if (m.protocolMessage?.editedMessage) m = m.protocolMessage.editedMessage;
+        if (m?.editedMessage?.message) m = m.editedMessage.message;
+        if (m?.protocolMessage?.editedMessage) m = m.protocolMessage.editedMessage;
 
+        let katman = 0;
         while (
-          m.ephemeralMessage ||
-          m.viewOnceMessage ||
-          m.viewOnceMessageV2 ||
-          m.documentWithCaptionMessage
+          m && katman++ < 10 && (
+            m.ephemeralMessage ||
+            m.viewOnceMessage ||
+            m.viewOnceMessageV2 ||
+            m.documentWithCaptionMessage
+          )
         ) {
           m = (m.ephemeralMessage || m.viewOnceMessage || m.viewOnceMessageV2 || m.documentWithCaptionMessage).message;
-          if (m.editedMessage?.message) m = m.editedMessage.message;
+          if (m?.editedMessage?.message) m = m.editedMessage.message;
         }
+        if (!m) continue;
 
         const resimVar = Boolean(m.imageMessage);
         const videoVar = Boolean(m.videoMessage);
@@ -758,12 +819,16 @@ async function baslat() {
         let indirilenBuffer = null;
         if (medyaVar) {
           try {
-            indirilenBuffer = await downloadMediaMessage(
-              { key: msg.key, message: m },
-              'buffer',
-              {},
-              { reuploadRequest: sock.updateMediaMessage }
-            );
+            // İndirme takılırsa bildirim beklemesin: 90 sn sınır
+            indirilenBuffer = await Promise.race([
+              downloadMediaMessage(
+                { key: msg.key, message: m },
+                'buffer',
+                {},
+                { reuploadRequest: sock.updateMediaMessage }
+              ),
+              zamanAsimi(90000)
+            ]);
           } catch (e) {
             console.error('Medya indirme hatası:', e?.message || e);
           }
@@ -785,9 +850,9 @@ async function baslat() {
 
         if (!metin && !medyaVar) continue;
 
-        // Şablonlu mesajlarda sadece "Olay Türü" ve "Olayın Özeti" alanlarına bakılır
+        // Şablonlu mesajlarda tüm alanlar taranır; şablondaki "(Örn: ...)" örnekleri önceden temizlenir
         const sablon = sablonuAyristir(metin);
-        const aranacakMetin = sablon ? `${sablon.tur || ''}\n${sablon.ozet || ''}` : metin;
+        const aranacakMetin = sablon ? Object.values(sablon).join('\n') : metin;
         const orijinalMetin = aranacakMetin.toLocaleLowerCase('tr-TR');
         const sadelestirilmisMetin = orijinalMetin
           .replace(/ı/g, 'i')
@@ -797,25 +862,8 @@ async function baslat() {
           .replace(/ö/g, 'o')
           .replace(/ç/g, 'c');
 
-        const kapiGirisCikisMi = !sablon && (
-          orijinalMetin.includes('yaya giriş') || orijinalMetin.includes('yaya giris') ||
-          orijinalMetin.includes('araç giriş') || orijinalMetin.includes('arac giris') ||
-          orijinalMetin.includes('çıkış yapmıştır') || orijinalMetin.includes('cikis yapmistir') ||
-          (orijinalMetin.endsWith('giriş') || orijinalMetin.endsWith('giris'))
-        ) && (
-          !orijinalMetin.includes('kırık') &&
-          !orijinalMetin.includes('kirik') &&
-          !orijinalMetin.includes('hasar') &&
-          !orijinalMetin.includes('arız') &&
-          !orijinalMetin.includes('ariz') &&
-          !orijinalMetin.includes('kaza') &&
-          !orijinalMetin.includes('çalışm') &&
-          !orijinalMetin.includes('calism') &&
-          !orijinalMetin.includes('yerinden çık') &&
-          !orijinalMetin.includes('yerinden cik')
-        );
-
-        if (kapiGirisCikisMi) continue;
+        // Not: Eski "kapı giriş-çıkış" istisnası kaldırıldı; "Araç giriş bariyeri bozuk" gibi
+        // gerçek arıza mesajlarını da eliyordu. Gereksiz eşleşmeler !sil komutuyla ayarlanabilir.
 
         const kelimeEslesti = aktifKokler.some(kok =>
           orijinalMetin.includes(kok) || sadelestirilmisMetin.includes(kok)
