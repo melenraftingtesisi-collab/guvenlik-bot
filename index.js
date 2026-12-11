@@ -114,6 +114,32 @@ const TEMEL_KOKLER = [
   'yangın', 'yangin', 'duman', 'alarm çal', 'alarm cal', 'sabotaj'
 ];
 
+// --- GİRİŞ/ÇIKIŞ KAYITLARI İÇİN GÜÇLÜ ARIZA KELİMELERİ ---
+// Mesaj bir giriş/çıkış kaydıysa ("... giriş yaptı", "... çıkış yapmıştır"), sadece filtre
+// kelimesi geçmesi yetmez; ayrıca aşağıdaki gerçek arıza ifadelerinden biri de geçmelidir.
+// Böylece "Aydınlatma Müdürü giriş yaptı" ya da "ITM çalışması için giriş yaptı" iletilmez,
+// ama "Araç giriş bariyeri bozuk" iletilir. (Türkçe karaktersiz yazılır; metin de sadeleştirilir.)
+const GUCLU_ARIZA_KOKLERI = [
+  'ariz', 'bozuk', 'bozul', 'calismiy', 'calismam', 'calismaz', 'acilmiy', 'acilmam',
+  'kapanmiy', 'kapanmam', 'tutmuy', 'yanmiy', 'yanmam', 'okumuy', 'vermiy', 'kilitlen',
+  'devre disi', 'kesinti', 'elektrik yok', 'elektrik gitti', 'alinamiy',
+  'kirik', 'kiril', 'kirar', 'hasar', 'carp', 'kopt', 'kopmus', 'devril', 'sarkt', 'yikil',
+  'yerinden cik', 'sizinti', 'su bas', 'tasma', 'tasti', 'tasiyor', 'tikan', 'akinti',
+  'damla', 'patla', 'yangin', 'duman', 'alarm cal', 'sabotaj', 'kaza', 'kacak',
+  'alinmamak', 'zorlanm', 'delinm', 'kesilm', 'akit', 'tutanak', 'onarim'
+];
+const TEMEL_KOK_KUMESI = new Set(TEMEL_KOKLER);
+
+// Bir metnin giriş/çıkış kaydı olup olmadığı: "giriş yaptı", "çıkış yapmıştır", "giriş.",
+// "giriş, Samandıra", satır sonunda "giriş", ya da "Yaya giriş / Araç çıkış" ile başlayan satırlar.
+// "Giriş kapısı açılmıyor" ya da "G-2 giriş noktasında..." kayıt sayılmaz.
+function girisCikisKaydiMi(sadeMetin) {
+  return /(giris|cikis)\s*(yap|et)/.test(sadeMetin) ||
+         /(giris|cikis)\s*[.,;!]/.test(sadeMetin) ||
+         /(giris|cikis)\s*$/m.test(sadeMetin) ||
+         /^\s*(yaya|arac)\s*(giris|cikis)/m.test(sadeMetin);
+}
+
 // --- Genel durum (yeniden bağlanmalarda korunur) ---
 let globalSock = null;
 let zamanlayicilar = [];
@@ -865,14 +891,26 @@ async function baslatIc() {
         // Not: Eski "kapı giriş-çıkış" istisnası kaldırıldı; "Araç giriş bariyeri bozuk" gibi
         // gerçek arıza mesajlarını da eliyordu. Gereksiz eşleşmeler !sil komutuyla ayarlanabilir.
 
-        const kelimeEslesti = aktifKokler.some(kok =>
+        let kelimeEslesti = aktifKokler.some(kok =>
           orijinalMetin.includes(kok) || sadelestirilmisMetin.includes(kok)
         );
+        let elemeNedeni = '';
+        // Giriş/çıkış kaydıysa gerçek bir arıza ifadesi de aranır.
+        // Şablonlu olay bildirimleri bu kurala tabi değildir. WhatsApp'tan !ekle ile eklenen
+        // kelimeler de güçlü sayılır.
+        const gucluEslesti =
+          GUCLU_ARIZA_KOKLERI.some(kok => sadelestirilmisMetin.includes(kok)) ||
+          aktifKokler.some(kok => !TEMEL_KOK_KUMESI.has(kok) &&
+            (orijinalMetin.includes(kok) || sadelestirilmisMetin.includes(kok)));
+        if (kelimeEslesti && !sablon && girisCikisKaydiMi(sadelestirilmisMetin) && !gucluEslesti) {
+          kelimeEslesti = false;
+          elemeNedeni = ' (giriş/çıkış kaydı)';
+        }
 
         const kuyruktakiPaket = medyaKuyrugu.get(takipAnahtari);
 
         // İZLEME: dinlenen gruplardan gelen her mesaj kısaca loglanır
-        console.log(`[Gelen] ${dinlenenGruplar.get(remoteJid)} | ${msg.pushName || '-'} | ${medyaVar ? 'medya' : 'metin'}${sablon ? ' | şablon' : ''} | ${kelimeEslesti ? 'EŞLEŞTİ' : 'eşleşmedi'} | ${metin.replace(/\s+/g, ' ').slice(0, 60)}`);
+        console.log(`[Gelen] ${dinlenenGruplar.get(remoteJid)} | ${msg.pushName || '-'} | ${medyaVar ? 'medya' : 'metin'}${sablon ? ' | şablon' : ''} | ${kelimeEslesti ? 'EŞLEŞTİ' : 'eşleşmedi' + elemeNedeni} | ${metin.replace(/\s+/g, ' ').slice(0, 60)}`);
 
         if (kelimeEslesti || kuyruktakiPaket) {
           const gonderen = msg.pushName || 'Görevli';
